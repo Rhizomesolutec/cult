@@ -72,6 +72,12 @@ export type OrderAttrs = {
     /** Short-lived post-payment order page access token */
     viewToken?: string;
     viewTokenExpiresAt?: Date;
+    /** Razorpay order id (order_xxx) created server-side for this order */
+    razorpayOrderId?: string;
+    /** Razorpay payment id (pay_xxx) — set only after verified capture */
+    razorpayPaymentId?: string;
+    /** Amount in paise the Razorpay order was created for */
+    razorpayAmount?: number;
   };
   delivery: {
     agencyName: string;
@@ -174,6 +180,9 @@ const OrderSchema = new Schema<OrderAttrs>(
       verifiedAt: { type: Date },
       viewToken: { type: String, default: "" },
       viewTokenExpiresAt: { type: Date },
+      razorpayOrderId: { type: String, default: "" },
+      razorpayPaymentId: { type: String, default: "" },
+      razorpayAmount: { type: Number, default: 0 },
     },
     delivery: {
       agencyName: { type: String, default: "" },
@@ -197,6 +206,12 @@ OrderSchema.index(
       "payment.merchTxnId": { $type: "string", $gt: "" },
     },
   },
+);
+
+// Look up orders by Razorpay order id (webhooks / verification).
+OrderSchema.index(
+  { "payment.razorpayOrderId": 1 },
+  { partialFilterExpression: { "payment.razorpayOrderId": { $type: "string", $gt: "" } } },
 );
 
 export type OrderDocument = HydratedDocument<OrderAttrs>;
