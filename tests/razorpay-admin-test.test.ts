@@ -265,6 +265,220 @@ describe("webhook", () => {
   });
 });
 
+// ---- regression: paid is terminal, concurrency-safe -------------------------
+type FakeDoc = {
+  _id: string;
+  razorpayOrderId: string;
+  razorpayPaymentId: string;
+  amount: number;
+  currency: string;
+  status: string;
+  lastError: string;
+  processedEventIds: string[];
+  webhook: { verified: boolean; lastEvent: string; count: number; receivedAt?: Date };
+  browserVerifiedAt?: Date;
+};
+type Obj = Record<string, unknown>;
+const clone = <T,>(v: T): T => structuredClone(v);
+
+/**
+ * Stateful in-memory stand-in for the Mongo collection. updateOne evaluates the
+ * filter and applies the update synchronously (atomic, like a single-document
+ * Mongo write). findOne returns a snapshot and can be gated so several readers
+ * all read BEFORE any writer commits — reproducing the stale-read race.
+ */
+function installFakeCollection(initial: FakeDoc, opts: { readers?: number } = {}) {
+  const doc: FakeDoc = clone(initial);
+  const raw = doc as unknown as Obj;
+  let waiting: Array<() => void> = [];
+  const gate = async () => {
+    if (!opts.readers) return;
+    await new Promise<void>((resolve) => {
+      waiting.push(resolve);
+      if (waiting.length >= opts.readers!) {
+        const all = waiting;
+        waiting = [];
+        all.forEach((r) => r());
+      }
+    });
+  };
+  const get = (path: string): unknown =>
+    path.split(".").reduce<unknown>((o, k) => (o as Obj | undefined)?.[k], raw);
+  const set = (path: string, value: unknown) => {
+    const keys = path.split(".");
+    let o = raw;
+    for (const k of keys.slice(0, -1)) {
+      o[k] = o[k] ?? {};
+      o = o[k] as Obj;
+    }
+    o[keys[keys.length - 1]] = value;
+  };
+  const matches = (filter: Obj) =>
+    Object.entries(filter).every(([k, cond]) => {
+      if (k === "_id") return doc._id === cond;
+      const v = get(k);
+      if (cond && typeof cond === "object" && "$ne" in cond) {
+        const ne = (cond as { $ne: unknown }).$ne;
+        return Array.isArray(v) ? !v.includes(ne) : v !== ne;
+      }
+      return v === cond;
+    });
+
+  testModel.findOne.mockImplementation(async () => {
+    const snapshot = clone(doc);
+    await gate();
+    return snapshot;
+  });
+  testModel.findById.mockImplementation(async () => clone(doc));
+  testModel.updateOne.mockImplementation(async (filter: Obj, update: Obj) => {
+    await Promise.resolve(); // yield, so concurrent callers interleave
+    if (!matches(filter)) return { matchedCount: 0, modifiedCount: 0 };
+    for (const [k, v] of Object.entries((update.$set ?? {}) as Obj)) set(k, v);
+    for (const [k, v] of Object.entries((update.$inc ?? {}) as Obj)) {
+      set(k, ((get(k) as number | undefined) ?? 0) + (v as number));
+    }
+    for (const [k, v] of Object.entries((update.$addToSet ?? {}) as Obj)) {
+      const arr = ((get(k) as unknown[] | undefined) ?? []).slice();
+      if (!arr.includes(v)) arr.push(v);
+      set(k, arr);
+    }
+    return { matchedCount: 1, modifiedCount: 1 };
+  });
+  return doc;
+}
+
+const base = (over: Partial<FakeDoc> = {}): FakeDoc => ({
+  _id: "r1",
+  razorpayOrderId: "order_T1",
+  razorpayPaymentId: "",
+  amount: 1000,
+  currency: "INR",
+  status: "created",
+  lastError: "",
+  processedEventIds: [],
+  webhook: { verified: false, lastEvent: "", count: 0 },
+  ...over,
+});
+const pay = (
+  status: string,
+  over: Partial<{ id: string; order_id: string; amount: number; currency: string; error_description: string }> = {},
+) => ({
+  id: "pay_1",
+  order_id: "order_T1",
+  amount: 1000,
+  currency: "INR",
+  status,
+  ...over,
+});
+
+describe("paid is terminal and concurrency-safe", () => {
+  const apply = async (
+    payment: ReturnType<typeof pay>,
+    extra: { eventId?: string; event?: string; source?: "browser" | "webhook" } = {},
+  ) => {
+    const { applyTestPaymentResult } = await import("@/lib/payments/razorpay/test-payments");
+    return applyTestPaymentResult({
+      razorpayOrderId: "order_T1",
+      payment,
+      source: extra.source ?? "webhook",
+      event: extra.event,
+      eventId: extra.eventId,
+    });
+  };
+
+  it("a paid record cannot become failed", async () => {
+    const doc = installFakeCollection(base({ status: "paid", razorpayPaymentId: "pay_1" }));
+    await apply(pay("failed", { id: "pay_other", error_description: "late" }), { eventId: "e1", event: "payment.failed" });
+    expect(doc.status).toBe("paid");
+    expect(doc.razorpayPaymentId).toBe("pay_1");
+    expect(doc.lastError).toBe("");
+  });
+
+  it("a paid record cannot become authorized", async () => {
+    const doc = installFakeCollection(base({ status: "paid", razorpayPaymentId: "pay_1" }));
+    await apply(pay("authorized", { id: "pay_other" }), { eventId: "e1" });
+    expect(doc.status).toBe("paid");
+    expect(doc.razorpayPaymentId).toBe("pay_1");
+  });
+
+  it("a paid record cannot become created", async () => {
+    const doc = installFakeCollection(base({ status: "paid", razorpayPaymentId: "pay_1" }));
+    await apply(pay("created", { id: "pay_other" }), { eventId: "e1" });
+    expect(doc.status).toBe("paid");
+    expect(doc.razorpayPaymentId).toBe("pay_1");
+  });
+
+  it("still records webhook tracking when ignoring a stale event on a paid record", async () => {
+    const doc = installFakeCollection(base({ status: "paid", razorpayPaymentId: "pay_1" }));
+    await apply(pay("failed"), { eventId: "e1", event: "payment.failed" });
+    expect(doc.webhook).toMatchObject({ verified: true, lastEvent: "payment.failed", count: 1 });
+    expect(doc.processedEventIds).toEqual(["e1"]);
+  });
+
+  it("created → captured marks paid; failed → captured recovers to paid", async () => {
+    const doc = installFakeCollection(base({ status: "failed" }));
+    await apply(pay("captured"), { eventId: "e1", event: "payment.captured" });
+    expect(doc.status).toBe("paid");
+    expect(doc.razorpayPaymentId).toBe("pay_1");
+  });
+
+  it("browser verification is tracked and cannot downgrade a webhook-paid record", async () => {
+    const doc = installFakeCollection(base({ status: "paid", razorpayPaymentId: "pay_1" }));
+    await apply(pay("captured"), { source: "browser" });
+    expect(doc.status).toBe("paid");
+    expect(doc.browserVerifiedAt).toBeInstanceOf(Date);
+  });
+
+  it.each([
+    { name: "failed first, then captured", order: ["failed", "captured"] },
+    { name: "captured first, then failed", order: ["captured", "failed"] },
+  ])("concurrent captured and failed events never leave a paid payment failed ($name)", async ({ order }) => {
+    // Both handlers read status "created" before either writes.
+    const doc = installFakeCollection(base(), { readers: 2 });
+    await Promise.all(
+      order.map((s, i) =>
+        apply(pay(s, { id: s === "captured" ? "pay_ok" : "pay_bad" }), {
+          eventId: `evt_${i}_${s}`,
+          event: `payment.${s}`,
+        }),
+      ),
+    );
+    expect(doc.status).toBe("paid");
+    expect(doc.razorpayPaymentId).toBe("pay_ok");
+    expect(doc.processedEventIds).toHaveLength(2);
+    expect(doc.webhook.count).toBe(2);
+  });
+
+  it("duplicate event ids stay idempotent (sequential and concurrent)", async () => {
+    const doc = installFakeCollection(base());
+    const first = await apply(pay("captured"), { eventId: "evt_dup", event: "payment.captured" });
+    const second = await apply(pay("captured"), { eventId: "evt_dup", event: "payment.captured" });
+    expect(first.found && first.duplicate).toBe(false);
+    expect(second.found && second.duplicate).toBe(true);
+    expect(doc.webhook.count).toBe(1);
+
+    const doc2 = installFakeCollection(base(), { readers: 2 });
+    const [a, b] = await Promise.all([
+      apply(pay("captured"), { eventId: "evt_same", event: "payment.captured" }),
+      apply(pay("captured"), { eventId: "evt_same", event: "payment.captured" }),
+    ]);
+    const dups = [a, b].filter((r) => r.found && r.duplicate).length;
+    expect(dups).toBe(1);
+    expect(doc2.webhook.count).toBe(1);
+    expect(doc2.processedEventIds).toEqual(["evt_same"]);
+  });
+
+  it("still rejects amount, currency and order id mismatches without writing", async () => {
+    const doc = installFakeCollection(base());
+    await expect(apply(pay("captured", { amount: 999 }), { eventId: "e1" })).rejects.toBeInstanceOf(TestPaymentMismatchError);
+    await expect(apply(pay("captured", { currency: "USD" }), { eventId: "e2" })).rejects.toBeInstanceOf(TestPaymentMismatchError);
+    await expect(apply(pay("captured", { order_id: "order_OTHER" }), { eventId: "e3" })).rejects.toBeInstanceOf(TestPaymentMismatchError);
+    expect(doc.status).toBe("created");
+    expect(doc.processedEventIds).toEqual([]);
+    expect(testModel.updateOne).not.toHaveBeenCalled();
+  });
+});
+
 describe("isolation (static)", () => {
   it("test-payment modules never import Order, Product, Cart or email code", () => {
     for (const f of [
