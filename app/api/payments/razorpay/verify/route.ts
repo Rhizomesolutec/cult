@@ -14,8 +14,10 @@ import {
 } from "@/lib/payments/razorpay/config";
 import {
   applyCapturedRazorpayPayment,
+  RazorpayDuplicatePaymentRecordedError,
   RazorpayVerificationError,
 } from "@/lib/payments/razorpay/fulfill";
+import { orderHasRazorpayOrderId } from "@/lib/payments/razorpay/order-matching";
 
 export const runtime = "nodejs";
 
@@ -57,20 +59,23 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: "Unauthorized order" }, { status: 403 });
     }
 
-    if (order.status === "paid" && order.payment?.razorpayOrderId === razorpayOrderId) {
+    if (
+      order.status === "paid" &&
+      orderHasRazorpayOrderId(order, razorpayOrderId) &&
+      (!order.payment?.provider || order.payment.provider === "razorpay") &&
+      order.payment?.razorpayPaymentId === paymentId
+    ) {
       return NextResponse.json({
         verified: true,
         alreadyPaid: true,
         orderId: String(order._id),
+        fulfillmentStatus: order.fulfillmentStatus,
         access: await viewToken(order),
       });
     }
 
-    // 1) Razorpay order id must be the one we created for this order.
-    if (
-      !order.payment?.razorpayOrderId ||
-      order.payment.razorpayOrderId !== razorpayOrderId
-    ) {
+    // 1) Razorpay order id must be associated with this order (current or history).
+    if (!orderHasRazorpayOrderId(order, razorpayOrderId)) {
       return NextResponse.json({ error: "Payment verification failed" }, { status: 400 });
     }
 
@@ -99,6 +104,17 @@ export async function POST(req: Request) {
       access: await viewToken(result.order),
     });
   } catch (error) {
+    if (error instanceof RazorpayDuplicatePaymentRecordedError) {
+      return NextResponse.json(
+        {
+          verified: false,
+          duplicatePayment: true,
+          error:
+            "Order was already paid by another payment. The duplicate payment has been recorded for review.",
+        },
+        { status: 409 },
+      );
+    }
     if (error instanceof RazorpayVerificationError) {
       console.warn("[razorpay/verify] rejected:", error.message);
       return NextResponse.json({ error: "Payment verification failed" }, { status: 400 });

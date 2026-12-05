@@ -15,6 +15,13 @@ export type OrderItemAttrs = {
   quantity: number;
 };
 
+export type RazorpayOrderHistoryAttrs = {
+  razorpayOrderId: string;
+  amount: number;
+  currency: string;
+  createdAt?: Date;
+};
+
 export type EmailLogAttrs = {
   type:
     | "customer_confirmation"
@@ -53,7 +60,8 @@ export type OrderAttrs = {
     | "packed"
     | "shipped"
     | "delivered"
-    | "cancelled";
+    | "cancelled"
+    | "refund_pending";
   payment: {
     provider: string;
     demoRef: string;
@@ -78,6 +86,15 @@ export type OrderAttrs = {
     razorpayPaymentId?: string;
     /** Amount in paise the Razorpay order was created for */
     razorpayAmount?: number;
+    /** History of Razorpay order ids associated with this order */
+    razorpayOrderHistory?: RazorpayOrderHistoryAttrs[];
+    /** Short-lived atomic lock while creating a Razorpay order */
+    razorpayCreateLockToken?: string;
+    razorpayCreateLockExpiresAt?: Date | null;
+    /** Whether inventory was successfully deducted for this payment */
+    stockDeducted?: boolean;
+    /** True when payment was captured but order could not be fulfilled (refund needed) */
+    refundRequired?: boolean;
   };
   delivery: {
     agencyName: string;
@@ -101,6 +118,16 @@ const OrderItemSchema = new Schema<OrderItemAttrs>(
     image: { type: String, required: true },
     unitPrice: { type: Number, required: true, min: 0 },
     quantity: { type: Number, required: true, min: 1 },
+  },
+  { _id: false },
+);
+
+const RazorpayOrderHistorySchema = new Schema<RazorpayOrderHistoryAttrs>(
+  {
+    razorpayOrderId: { type: String, required: true },
+    amount: { type: Number, required: true, min: 0 },
+    currency: { type: String, default: "INR" },
+    createdAt: { type: Date },
   },
   { _id: false },
 );
@@ -161,6 +188,7 @@ const OrderSchema = new Schema<OrderAttrs>(
         "shipped",
         "delivered",
         "cancelled",
+        "refund_pending",
       ],
       default: "awaiting_payment",
       index: true,
@@ -183,6 +211,11 @@ const OrderSchema = new Schema<OrderAttrs>(
       razorpayOrderId: { type: String, default: "" },
       razorpayPaymentId: { type: String, default: "" },
       razorpayAmount: { type: Number, default: 0 },
+      razorpayOrderHistory: { type: [RazorpayOrderHistorySchema], default: [] },
+      razorpayCreateLockToken: { type: String, default: "" },
+      razorpayCreateLockExpiresAt: { type: Date, default: null },
+      stockDeducted: { type: Boolean, default: false },
+      refundRequired: { type: Boolean, default: false },
     },
     delivery: {
       agencyName: { type: String, default: "" },
@@ -209,9 +242,16 @@ OrderSchema.index(
 );
 
 // Look up orders by Razorpay order id (webhooks / verification).
+// Kept non-unique here so existing collections do not hit IndexOptionsConflict.
 OrderSchema.index(
   { "payment.razorpayOrderId": 1 },
   { partialFilterExpression: { "payment.razorpayOrderId": { $type: "string", $gt: "" } } },
+);
+
+// Look up orders by historical Razorpay order ids (webhooks after amount change).
+OrderSchema.index(
+  { "payment.razorpayOrderHistory.razorpayOrderId": 1 },
+  { sparse: true },
 );
 
 export type OrderDocument = HydratedDocument<OrderAttrs>;

@@ -1,20 +1,56 @@
 import { NextResponse } from "next/server";
 import { connectDB } from "@/lib/db";
 import { getCartSessionId } from "@/lib/commerce";
-import { Order } from "@/lib/models/Order";
+import { Order, type OrderDocument } from "@/lib/models/Order";
 import {
   createOrderAccessToken,
   issueOrderViewToken,
 } from "@/lib/payments/nttdata/order-access";
 import {
   customerPaymentsEnabled,
-  getRazorpayClient,
   getRazorpayConfig,
   toPaise,
 } from "@/lib/payments/razorpay/config";
+import { getOrCreateCustomerRazorpayOrder } from "@/lib/payments/razorpay/create-order-lock";
 import { payableAmount } from "@/lib/pricing";
 
 export const runtime = "nodejs";
+
+async function alreadyPaidResponse(order: OrderDocument) {
+  let access = "";
+  try {
+    access = await issueOrderViewToken(order);
+  } catch {
+    access = createOrderAccessToken(String(order._id), order.sessionId);
+  }
+  return NextResponse.json({
+    alreadyPaid: true,
+    orderId: String(order._id),
+    access,
+  });
+}
+
+function checkoutPayload(
+  keyId: string,
+  order: OrderDocument,
+  razorpayOrderId: string,
+  amount: number,
+  currency: string,
+) {
+  return NextResponse.json({
+    keyId,
+    razorpayOrderId,
+    amount,
+    currency,
+    orderId: String(order._id),
+    orderNumber: order.orderNumber,
+    customer: {
+      name: order.customer.name,
+      email: order.customer.email,
+      phone: order.customer.phone || "",
+    },
+  });
+}
 
 export async function POST(req: Request) {
   // Customer Razorpay payments are disabled; only the admin test flow is live.
@@ -50,17 +86,7 @@ export async function POST(req: Request) {
     }
 
     if (order.status === "paid") {
-      let access = "";
-      try {
-        access = await issueOrderViewToken(order);
-      } catch {
-        access = createOrderAccessToken(String(order._id), order.sessionId);
-      }
-      return NextResponse.json({
-        alreadyPaid: true,
-        orderId: String(order._id),
-        access,
-      });
+      return alreadyPaidResponse(order);
     }
     if (order.status === "cancelled") {
       return NextResponse.json(
@@ -69,63 +95,59 @@ export async function POST(req: Request) {
       );
     }
 
-    // Amount comes only from trusted server-side order data.
+    // Amount and currency come only from trusted server-side order data.
     const amount = toPaise(payableAmount(order));
     if (!Number.isInteger(amount) || amount < 100) {
       return NextResponse.json({ error: "Invalid order amount" }, { status: 400 });
     }
-    const currency = "INR";
-
-    let razorpayOrderId = order.payment?.razorpayOrderId || "";
-    const reusable =
-      razorpayOrderId &&
-      order.payment?.razorpayAmount === amount &&
-      order.payment?.provider === "razorpay";
-
-    if (!reusable) {
-      const rzp = getRazorpayClient();
-      const created = await rzp.orders.create({
-        amount,
-        currency,
-        receipt: order.orderNumber.slice(0, 40),
-        notes: { orderId: String(order._id), orderNumber: order.orderNumber },
-      });
-      razorpayOrderId = created.id;
-      await Order.updateOne(
-        { _id: order._id, status: { $ne: "paid" } },
-        {
-          $set: {
-            status: "pending_payment",
-            fulfillmentStatus: "awaiting_payment",
-            "payment.provider": "razorpay",
-            "payment.razorpayOrderId": razorpayOrderId,
-            "payment.razorpayAmount": amount,
-            "payment.razorpayPaymentId": "",
-            "payment.lastStatusCode": "created",
-            "payment.lastStatusMessage": "Awaiting customer payment",
-          },
-        },
-      );
-    } else if (order.status === "failed") {
-      await Order.updateOne(
-        { _id: order._id, status: "failed" },
-        { $set: { status: "pending_payment", fulfillmentStatus: "awaiting_payment" } },
-      );
+    const currency = (order.currency || "INR").trim().toUpperCase();
+    if (currency !== "INR") {
+      return NextResponse.json({ error: "Unsupported currency" }, { status: 400 });
     }
 
-    return NextResponse.json({
-      keyId: config.keyId,
-      razorpayOrderId,
+    const outcome = await getOrCreateCustomerRazorpayOrder({
+      order,
       amount,
       currency,
-      orderId: String(order._id),
-      orderNumber: order.orderNumber,
-      customer: {
-        name: order.customer.name,
-        email: order.customer.email,
-        phone: order.customer.phone || "",
-      },
+      lockConfig: process.env.VITEST ? { pollDelayMs: 15 } : undefined,
     });
+
+    switch (outcome.kind) {
+      case "ok":
+        return checkoutPayload(
+          config.keyId,
+          outcome.order,
+          outcome.razorpayOrderId,
+          amount,
+          currency,
+        );
+      case "already_paid":
+        return alreadyPaidResponse(outcome.order);
+      case "cancelled":
+        return NextResponse.json(
+          { error: "Order is cancelled and cannot be paid" },
+          { status: 400 },
+        );
+      case "not_found":
+        return NextResponse.json({ error: "Order not found" }, { status: 404 });
+      case "in_progress":
+        return NextResponse.json(
+          { error: "Payment initiation is already in progress. Please try again." },
+          { status: 409 },
+        );
+      case "uncertain":
+        console.warn("[razorpay/create-order] uncertain upstream outcome:", outcome.reason);
+        return NextResponse.json(
+          { error: "Payment provider response was delayed. Please wait a moment and try again." },
+          { status: 503 },
+        );
+      case "failed":
+        console.error("[razorpay/create-order]", outcome.reason);
+        return NextResponse.json(
+          { error: "Failed to start payment" },
+          { status: 500 },
+        );
+    }
   } catch (error) {
     console.error(
       "[razorpay/create-order]",
