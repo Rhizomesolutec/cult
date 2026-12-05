@@ -1,0 +1,130 @@
+import { NextResponse } from "next/server";
+import { connectDB } from "@/lib/db";
+import { Order, type OrderDocument } from "@/lib/models/Order";
+import {
+  customerPaymentsEnabled,
+  hmacMatches,
+  type RazorpayPaymentEntity,
+} from "@/lib/payments/razorpay/config";
+import {
+  applyCapturedRazorpayPayment,
+  RazorpayVerificationError,
+  recordRazorpayFailure,
+} from "@/lib/payments/razorpay/fulfill";
+import { TestPaymentMismatchError } from "@/lib/payments/razorpay/test-mode";
+import { applyTestPaymentResult } from "@/lib/payments/razorpay/test-payments";
+
+export const runtime = "nodejs";
+
+type WebhookBody = {
+  event?: string;
+  payload?: {
+    payment?: { entity?: RazorpayPaymentEntity };
+    order?: { entity?: { id?: string } };
+  };
+};
+
+const HANDLED_EVENTS = ["payment.captured", "payment.failed", "order.paid"];
+
+/**
+ * One endpoint, two isolated signature domains:
+ *  - RAZORPAY_TEST_WEBHOOK_SECRET → admin TEST transactions only. These events
+ *    can only touch RazorpayTestPayment records, never Orders, stock or email.
+ *  - RAZORPAY_WEBHOOK_SECRET → customer Orders, only when customer Razorpay
+ *    payments are explicitly enabled (off by default).
+ */
+export async function POST(req: Request) {
+  const testSecret = process.env.RAZORPAY_TEST_WEBHOOK_SECRET?.trim() || "";
+  const customerSecret = process.env.RAZORPAY_WEBHOOK_SECRET?.trim() || "";
+  if (!testSecret && !customerSecret) {
+    return NextResponse.json({ error: "Webhook not configured" }, { status: 503 });
+  }
+
+  // Signature must be computed over the exact raw body.
+  const rawBody = await req.text();
+  const signature = req.headers.get("x-razorpay-signature") || "";
+  const isTest = Boolean(testSecret) && hmacMatches(testSecret, rawBody, signature);
+  const isCustomer =
+    !isTest && Boolean(customerSecret) && hmacMatches(customerSecret, rawBody, signature);
+  if (!isTest && !isCustomer) {
+    console.warn("[razorpay/webhook] invalid signature");
+    return NextResponse.json({ error: "Invalid signature" }, { status: 400 });
+  }
+
+  let body: WebhookBody;
+  try {
+    body = JSON.parse(rawBody) as WebhookBody;
+  } catch {
+    return NextResponse.json({ error: "Invalid payload" }, { status: 400 });
+  }
+
+  const event = body.event || "";
+  const payment = body.payload?.payment?.entity;
+  const razorpayOrderId = payment?.order_id || body.payload?.order?.entity?.id || "";
+  if (!HANDLED_EVENTS.includes(event) || !payment || !razorpayOrderId) {
+    return NextResponse.json({ ok: true, ignored: true });
+  }
+
+  try {
+    await connectDB();
+
+    if (isTest) {
+      const eventId = req.headers.get("x-razorpay-event-id") || "";
+      const result = await applyTestPaymentResult({
+        razorpayOrderId,
+        payment,
+        source: "webhook",
+        event,
+        eventId,
+      });
+      console.info("[razorpay/webhook] test event", {
+        event,
+        found: result.found,
+        duplicate: result.found ? result.duplicate : false,
+      });
+      return NextResponse.json({
+        ok: true,
+        test: true,
+        ignored: !result.found,
+        duplicate: result.found ? result.duplicate : false,
+      });
+    }
+
+    // Customer Orders: ignored entirely unless explicitly enabled.
+    if (!customerPaymentsEnabled()) {
+      return NextResponse.json({ ok: true, ignored: true });
+    }
+
+    const order = (await Order.findOne({
+      "payment.razorpayOrderId": razorpayOrderId,
+    })) as OrderDocument | null;
+    if (!order) {
+      return NextResponse.json({ ok: true, ignored: true });
+    }
+
+    if (event === "payment.failed") {
+      const changed = await recordRazorpayFailure(order, payment);
+      return NextResponse.json({ ok: true, recorded: changed });
+    }
+    if (payment.status !== "captured") {
+      return NextResponse.json({ ok: true, ignored: true });
+    }
+    const result = await applyCapturedRazorpayPayment(order, payment);
+    return NextResponse.json({
+      ok: true,
+      markedPaid: result.markedPaid,
+      alreadyPaid: result.alreadyPaid,
+    });
+  } catch (error) {
+    if (error instanceof RazorpayVerificationError || error instanceof TestPaymentMismatchError) {
+      // Mismatch is permanent — retrying will not help.
+      console.warn("[razorpay/webhook] rejected:", error.message);
+      return NextResponse.json({ ok: true, rejected: true });
+    }
+    console.error(
+      "[razorpay/webhook]",
+      error instanceof Error ? error.message : "unknown",
+    );
+    return NextResponse.json({ error: "Processing failed" }, { status: 500 });
+  }
+}
