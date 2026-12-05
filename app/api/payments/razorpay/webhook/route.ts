@@ -1,6 +1,5 @@
 import { NextResponse } from "next/server";
 import { connectDB } from "@/lib/db";
-import { Order, type OrderDocument } from "@/lib/models/Order";
 import {
   customerPaymentsEnabled,
   hmacMatches,
@@ -8,9 +7,11 @@ import {
 } from "@/lib/payments/razorpay/config";
 import {
   applyCapturedRazorpayPayment,
+  RazorpayDuplicatePaymentRecordedError,
   RazorpayVerificationError,
   recordRazorpayFailure,
 } from "@/lib/payments/razorpay/fulfill";
+import { findCustomerOrderForWebhook } from "@/lib/payments/razorpay/order-matching";
 import { TestPaymentMismatchError } from "@/lib/payments/razorpay/test-mode";
 import { applyTestPaymentResult } from "@/lib/payments/razorpay/test-payments";
 
@@ -20,7 +21,7 @@ type WebhookBody = {
   event?: string;
   payload?: {
     payment?: { entity?: RazorpayPaymentEntity };
-    order?: { entity?: { id?: string } };
+    order?: { entity?: { id?: string; notes?: Record<string, string> | null } };
   };
 };
 
@@ -95,12 +96,29 @@ export async function POST(req: Request) {
       return NextResponse.json({ ok: true, ignored: true });
     }
 
-    const order = (await Order.findOne({
-      "payment.razorpayOrderId": razorpayOrderId,
-    })) as OrderDocument | null;
-    if (!order) {
+    const notesOrderId =
+      (typeof payment.notes?.orderId === "string" && payment.notes.orderId.trim()) ||
+      (typeof body.payload?.order?.entity?.notes?.orderId === "string" &&
+        body.payload.order.entity.notes.orderId.trim()) ||
+      "";
+    const match = await findCustomerOrderForWebhook({
+      razorpayOrderId,
+      notesOrderId,
+    });
+    if (match.ambiguous) {
+      console.error(
+        "[razorpay/webhook] ambiguous Razorpay order match — refusing to fulfil",
+        {
+          event,
+          matchedOrderCount: match.matchedCount,
+        },
+      );
+      return NextResponse.json({ ok: true, rejected: true, ambiguous: true });
+    }
+    if (!match.order) {
       return NextResponse.json({ ok: true, ignored: true });
     }
+    const order = match.order;
 
     if (event === "payment.failed") {
       const changed = await recordRazorpayFailure(order, payment);
@@ -114,8 +132,17 @@ export async function POST(req: Request) {
       ok: true,
       markedPaid: result.markedPaid,
       alreadyPaid: result.alreadyPaid,
+      ...(result.refundRequired ? { refundRequired: true } : {}),
     });
   } catch (error) {
+    if (error instanceof RazorpayDuplicatePaymentRecordedError) {
+      // Duplicate captured payment is durably persisted; safe to acknowledge.
+      return NextResponse.json({
+        ok: true,
+        duplicatePaymentRecorded: true,
+        alreadyRecorded: error.alreadyRecorded,
+      });
+    }
     if (error instanceof RazorpayVerificationError || error instanceof TestPaymentMismatchError) {
       // Mismatch is permanent — retrying will not help.
       console.warn("[razorpay/webhook] rejected:", error.message);
