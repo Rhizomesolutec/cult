@@ -303,6 +303,54 @@
   color: var(--cult-red-bright);
 }
 
+.badgeWarn {
+  border-color: rgba(245, 158, 11, 0.65);
+  background: rgba(245, 158, 11, 0.14);
+  color: #fbbf24;
+  font-weight: 700;
+}
+
+.orderRefundPending {
+  border-color: rgba(245, 158, 11, 0.7);
+  box-shadow: inset 3px 0 0 #f59e0b;
+}
+
+.alertBanner {
+  margin: 0 0 1rem;
+  padding: 0.75rem 0.9rem;
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.1);
+  color: #fde68a;
+  font-size: var(--text-sm);
+  line-height: 1.45;
+}
+
+.filterBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0.75rem 0 1rem;
+}
+
+.filterBtnActive {
+  border-color: var(--cult-red);
+  color: var(--cult-cream);
+  background: rgba(224, 32, 32, 0.18);
+}
+
+.dupBlock {
+  margin-bottom: 0.85rem;
+  padding: 1rem;
+  border: 1px solid var(--cult-border);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.dupBlockPending {
+  border-color: rgba(245, 158, 11, 0.6);
+  box-shadow: inset 3px 0 0 #f59e0b;
+}
+
 .loginPage {
   min-height: 100vh;
   display: grid;

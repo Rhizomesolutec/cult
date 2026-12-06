@@ -1,309 +1,98 @@
 "use client";
 
+import Image from "next/image";
 import Link from "next/link";
-import {
-  FormEvent,
-  useEffect,
-  useRef,
-  useState,
-  useSyncExternalStore,
-} from "react";
+import { FormEvent, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { SiteHeader } from "@/app/components/SiteHeader";
-import {
-  buildCheckoutWhatsAppMessage,
-  whatsAppUrl,
-} from "@/app/config/whatsapp";
 import { useCart } from "@/components/CartProvider";
 import { formatINR } from "@/lib/commerce-client";
 import styles from "./page.module.css";
 
-/**
- * Hosts that run the real NTT DATA Atom UAT checkout: local development only.
- * Live hosts (e.g. www.cultscribe.com) keep the WhatsApp order flow.
- */
-const ATOM_CHECKOUT_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+type RazorpayHandlerResponse = {
+  razorpay_payment_id: string;
+  razorpay_order_id: string;
+  razorpay_signature: string;
+};
 
-function isAtomCheckoutHost(hostname: string) {
-  return ATOM_CHECKOUT_HOSTS.has(hostname.toLowerCase());
-}
+type RazorpayCheckoutOptions = {
+  key: string;
+  amount: number;
+  currency: string;
+  order_id: string;
+  name: string;
+  description: string;
+  prefill: { name: string; email: string; contact: string };
+  theme: { color: string };
+  handler: (response: RazorpayHandlerResponse) => void;
+  modal: { ondismiss: () => void };
+};
 
-/** The hostname never changes during a page session, so nothing to subscribe to. */
-function subscribeToHost() {
-  return () => {};
-}
+type RazorpayInstance = {
+  open: () => void;
+  on: (
+    event: "payment.failed",
+    cb: (response: { error?: { description?: string } }) => void,
+  ) => void;
+};
+
+type CheckoutStage = "idle" | "creating" | "opening" | "verifying";
 
 declare global {
   interface Window {
-    AtomPaynetz?: new (
-      options: {
-        atomTokenId: string;
-        merchId: string;
-        custEmail: string;
-        custMobile: string;
-        returnUrl: string;
-        merchantLogo?: string;
-        bgColor?: string;
-      },
-      env?: "uat" | "prod",
-    ) => unknown;
+    Razorpay?: new (options: RazorpayCheckoutOptions) => RazorpayInstance;
   }
 }
 
-const LOCAL_CHECKOUT_JS = "/payments/nttdata/atomcheckout-uat.js";
+const RAZORPAY_CHECKOUT_JS = "https://checkout.razorpay.com/v1/checkout.js";
 
-function removeFailedCheckoutScripts() {
-  document
-    .querySelectorAll<HTMLScriptElement>(`script[data-nttdata-checkout="1"]`)
-    .forEach((node) => {
-      if (!window.AtomPaynetz) node.remove();
-    });
-}
-
-function loadAtomCheckoutScriptOnce(src: string): Promise<void> {
+function loadRazorpayScript(): Promise<void> {
   return new Promise((resolve, reject) => {
-    if (window.AtomPaynetz) {
+    if (window.Razorpay) {
       resolve();
       return;
     }
-
-    // Reuse an in-flight script tag so the CDN is not requested twice.
     const existing = document.querySelector<HTMLScriptElement>(
-      `script[data-nttdata-checkout="1"][data-src-base="${CSS.escape(src)}"]`,
+      `script[src="${RAZORPAY_CHECKOUT_JS}"]`,
     );
     if (existing) {
-      existing.addEventListener("load", () => {
-        if (window.AtomPaynetz) resolve();
-        else reject(new Error("NTT DATA checkout library did not initialize"));
-      }, { once: true });
+      existing.addEventListener(
+        "load",
+        () => {
+          if (window.Razorpay) resolve();
+          else reject(new Error("Payment window failed to initialize."));
+        },
+        { once: true },
+      );
       existing.addEventListener(
         "error",
         () =>
           reject(
-            new Error(
-              `Failed to load NTT DATA checkout script from ${
-                src.startsWith("/") ? "local fallback" : "UAT CDN"
-              }`,
-            ),
+            new Error("Could not load the payment window. Please try again."),
           ),
         { once: true },
       );
       return;
     }
 
-    removeFailedCheckoutScripts();
-
     const script = document.createElement("script");
-    const withCacheBust = `${src}${src.includes("?") ? "&" : "?"}v=${Date.now()}`;
-    script.src = withCacheBust;
+    script.src = RAZORPAY_CHECKOUT_JS;
     script.async = true;
-    script.dataset.nttdataCheckout = "1";
-    script.dataset.srcBase = src;
     script.onload = () => {
-      if (window.AtomPaynetz) resolve();
-      else {
-        script.remove();
-        reject(new Error("NTT DATA checkout library did not initialize"));
-      }
+      if (window.Razorpay) resolve();
+      else reject(new Error("Payment window failed to initialize."));
     };
-    script.onerror = () => {
-      script.remove();
-      reject(
-        new Error(
-          `Failed to load NTT DATA checkout script from ${
-            src.startsWith("/") ? "local fallback" : "UAT CDN"
-          }`,
-        ),
-      );
-    };
+    script.onerror = () =>
+      reject(new Error("Could not load the payment window. Please try again."));
     document.head.appendChild(script);
   });
 }
 
-async function loadAtomCheckoutScript(src: string): Promise<void> {
-  const candidates = [src];
-  if (src !== LOCAL_CHECKOUT_JS) {
-    candidates.push(LOCAL_CHECKOUT_JS);
-  }
-
-  let lastError: Error | null = null;
-  for (const candidate of candidates) {
-    try {
-      await loadAtomCheckoutScriptOnce(candidate);
-      return;
-    } catch (err) {
-      lastError = err instanceof Error ? err : new Error(String(err));
-    }
-  }
-
-  throw (
-    lastError ||
-    new Error(
-      "Failed to load NTT DATA checkout script. The UAT CDN may be temporarily unavailable.",
-    )
-  );
-}
-
-/** Remove Atom SDK loader / iframe leftovers after a failed open. */
-function clearAtomSdkUi() {
-  document.getElementById("iFrameAtomLoader")?.remove();
-  document.getElementById("atom_jiffy_pay")?.remove();
-  const modal = document.getElementById("aipayErrorModal");
-  if (modal) modal.style.display = "none";
-}
-
-function getCheckoutFrameHttpStatus(): number | undefined {
-  const entries = performance.getEntriesByType(
-    "resource",
-  ) as PerformanceResourceTiming[];
-  const hit = [...entries]
-    .reverse()
-    .find((e) => e.name.includes("checkout-frame.jsp"));
-  if (!hit) return undefined;
-  const status = (
-    hit as PerformanceResourceTiming & { responseStatus?: number }
-  ).responseStatus;
-  return typeof status === "number" && status > 0 ? status : undefined;
-}
-
-function isAtomIframeVisible(): boolean {
-  const iframe = document.getElementById(
-    "atom_jiffy_pay",
-  ) as HTMLIFrameElement | null;
-  if (!iframe) return false;
-  return getComputedStyle(iframe).display !== "none";
-}
-
-function isAtomErrorModalVisible(): boolean {
-  const errModal = document.getElementById("aipayErrorModal");
-  return Boolean(errModal && getComputedStyle(errModal).display !== "none");
-}
-
-/**
- * Atom UAT SDK often leaves `#iFrameAtomLoader` up after a successful frame open
- * (it clears on postMessage "hide" / cancel, not on form submit). Do not treat a
- * lingering loader alone as failure if the checkout iframe is visible.
- */
-function watchAtomCheckoutOpen(
-  options: { timeoutMs?: number; returnUrlIsLocal?: boolean } = {},
-): Promise<void> {
-  const timeoutMs = options.timeoutMs ?? 20000;
-  const returnUrlIsLocal = Boolean(options.returnUrlIsLocal);
-
-  return new Promise((resolve, reject) => {
-    let settled = false;
-
-    const finish = (err?: Error) => {
-      if (settled) return;
-      settled = true;
-      window.clearInterval(poll);
-      window.clearTimeout(timer);
-      window.removeEventListener("message", onMessage);
-      if (err) {
-        clearAtomSdkUi();
-        reject(err);
-      } else {
-        resolve();
-      }
-    };
-
-    const onMessage = (event: MessageEvent) => {
-      if (event.data === "cancelTransaction" || event.data === "sessionTimeout") {
-        console.info("[nttdata checkout] sdk_message", {
-          code: String(event.data),
-        });
-        finish(new Error("Payment was cancelled or the session timed out"));
-        return;
-      }
-      if (event.data === "hide") {
-        console.info("[nttdata checkout] sdk_message", { code: "hide" });
-        finish();
-      }
-    };
-
-    window.addEventListener("message", onMessage);
-
-    const poll = window.setInterval(() => {
-      if (isAtomErrorModalVisible()) {
-        const raw =
-          document.getElementById("custom-aipay-error-msg")?.textContent ||
-          "Payment SDK error";
-        const msg = raw.replace(/\s+/g, " ").trim();
-        console.info("[nttdata checkout] sdk_error_modal", {
-          messageLen: msg.length,
-        });
-        finish(new Error(msg || "Payment SDK error"));
-        return;
-      }
-
-      const frameStatus = getCheckoutFrameHttpStatus();
-      if (frameStatus === 403 || frameStatus === 404 || frameStatus === 503) {
-        console.info("[nttdata checkout] frame_http", { status: frameStatus });
-        finish(
-          new Error(
-            frameStatus === 503
-              ? "NTT DATA UAT payment page is temporarily unavailable (HTTP 503). Please try again in a few minutes."
-              : returnUrlIsLocal
-                ? "Payment page was blocked. Set NEXT_PUBLIC_APP_URL to a public HTTPS URL whitelisted with NTT DATA UAT, restart the server, and try again."
-                : "Payment page was blocked. Confirm your return URL domain is whitelisted with NTT DATA UAT, then try again.",
-          ),
-        );
-        return;
-      }
-
-      if (
-        isAtomIframeVisible() &&
-        frameStatus !== undefined &&
-        frameStatus < 400
-      ) {
-        console.info("[nttdata checkout] frame_open", { status: frameStatus });
-        finish();
-      } else if (isAtomIframeVisible() && frameStatus === undefined) {
-        console.info("[nttdata checkout] frame_open", { status: "unknown" });
-        finish();
-      }
-    }, 400);
-
-    const timer = window.setTimeout(() => {
-      const frameStatus = getCheckoutFrameHttpStatus();
-      const iframeVisible = isAtomIframeVisible();
-      const loaderPresent = Boolean(
-        document.getElementById("iFrameAtomLoader"),
-      );
-      console.info("[nttdata checkout] open_timeout", {
-        frameStatus: frameStatus ?? null,
-        iframeVisible,
-        loaderPresent,
-        returnUrlIsLocal,
-      });
-
-      if (frameStatus === 403 || frameStatus === 404 || frameStatus === 503) {
-        finish(
-          new Error(
-            frameStatus === 503
-              ? "NTT DATA UAT payment page is temporarily unavailable (HTTP 503). Please try again in a few minutes."
-              : returnUrlIsLocal
-                ? "Payment page was blocked. Use a public HTTPS NEXT_PUBLIC_APP_URL whitelisted for NTT DATA UAT."
-                : "Payment page was blocked. Confirm return URL whitelist with NTT DATA UAT.",
-          ),
-        );
-        return;
-      }
-
-      if (iframeVisible) {
-        finish();
-        return;
-      }
-
-      finish(
-        new Error(
-          returnUrlIsLocal
-            ? "Payment page did not open. Localhost return URLs are often rejected by NTT DATA UAT. Set NEXT_PUBLIC_APP_URL to a public HTTPS tunnel, whitelist that domain with NDPS, restart, and retry."
-            : "Payment page did not finish opening. Please try again.",
-        ),
-      );
-    }, timeoutMs);
-  });
+function buttonLabel(stage: CheckoutStage, total: number): string {
+  if (stage === "creating") return "Creating order…";
+  if (stage === "opening") return "Opening Razorpay…";
+  if (stage === "verifying") return "Verifying payment…";
+  return `Pay ${formatINR(total)} with Razorpay`;
 }
 
 export default function CheckoutPage() {
@@ -315,106 +104,75 @@ export default function CheckoutPage() {
   const [address, setAddress] = useState("");
   const [city, setCity] = useState("");
   const [pincode, setPincode] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [stage, setStage] = useState<CheckoutStage>("idle");
   const [error, setError] = useState("");
-  const [localReturnWarning, setLocalReturnWarning] = useState(false);
-  // Default WhatsApp (live). NTT DATA only when the browser is on localhost;
-  // the server snapshot is false so hydration stays consistent.
-  const useNttData = useSyncExternalStore(
-    subscribeToHost,
-    () => isAtomCheckoutHost(window.location.hostname),
-    () => false,
-  );
+  const [notice, setNotice] = useState("");
   const attemptRef = useRef(0);
 
-  useEffect(() => {
-    return () => {
-      clearAtomSdkUi();
-    };
-  }, []);
+  const busy = stage !== "idle";
 
   const onSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (busy) return;
+
+    const cleanPhone = phone.replace(/\D/g, "");
+    if (cleanPhone.length < 10) {
+      setError("Please enter a valid 10-digit phone number.");
+      return;
+    }
+    const cleanPincode = pincode.trim();
+    if (cleanPincode.length < 4) {
+      setError("Please enter a valid pincode.");
+      return;
+    }
+
     setError("");
-    setLocalReturnWarning(false);
-    clearAtomSdkUi();
-    setBusy(true);
+    setNotice("");
+    setStage("creating");
     const attempt = ++attemptRef.current;
-    const nttMode = isAtomCheckoutHost(window.location.hostname);
 
     try {
+      // 1. Create or reuse a server-priced CultScribe order (never sends totals).
       const checkoutRes = await fetch("/api/checkout", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          name,
-          email,
-          phone,
-          address,
-          city,
-          pincode,
+          name: name.trim(),
+          email: email.trim(),
+          phone: phone.trim(),
+          address: address.trim(),
+          city: city.trim(),
+          pincode: cleanPincode,
         }),
       });
       const checkoutData = await checkoutRes.json();
       if (!checkoutRes.ok) {
-        throw new Error(checkoutData.error || "Checkout failed");
+        throw new Error(checkoutData.error || "Could not create order.");
       }
 
       const order = checkoutData.order as { id: string; orderNumber: string };
 
-      // Live / non-local: WhatsApp shopping only.
-      if (!nttMode) {
-        const url = whatsAppUrl(
-          buildCheckoutWhatsAppMessage({
-            orderNumber: order.orderNumber,
-            name,
-            email,
-            phone,
-            address,
-            city,
-            pincode,
-            items: cart.items.map((item) => ({
-              name: item.name,
-              quantity: item.quantity,
-              lineTotal: item.lineTotal,
-            })),
-            subtotal: cart.subtotal,
-            deliveryCharge: cart.deliveryCharge,
-          }),
-        );
-        window.open(url, "_blank", "noopener,noreferrer");
-        await fetch("/api/cart", { method: "DELETE" });
-        await refresh();
-        return;
-      }
-
-      const payRes = await fetch("/api/payments/nttdata/initiate", {
+      // 2. Create or reuse a Razorpay order on the server using trusted order totals.
+      const rzpRes = await fetch("/api/payments/razorpay/create-order", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ orderId: order.id }),
       });
-      const payData = await payRes.json();
-      console.info("[nttdata checkout] initiate", {
-        httpStatus: payRes.status,
-        fields:
-          payData && typeof payData === "object" ? Object.keys(payData) : [],
-        hasAtomTokenId: Boolean(payData?.atomTokenId),
-        atomTokenIdLen:
-          typeof payData?.atomTokenId === "string" ||
-          typeof payData?.atomTokenId === "number"
-            ? String(payData.atomTokenId).length
-            : 0,
-        returnUrlIsLocal: Boolean(payData?.returnUrlIsLocal),
-        attempt,
-      });
-      if (!payRes.ok) {
-        throw new Error(payData.error || "Payment initiation failed");
+      const rzpData = await rzpRes.json();
+
+      if (!rzpRes.ok) {
+        if (rzpRes.status === 403) {
+          throw new Error(
+            "Online payments are currently unavailable. Please try again later.",
+          );
+        }
+        throw new Error(rzpData.error || "Could not start payment.");
       }
 
-      if (payData.alreadyPaid) {
+      if (rzpData.alreadyPaid) {
+        await refresh();
         const access =
-          typeof payData.access === "string" ? payData.access.trim() : "";
+          typeof rzpData.access === "string" ? rzpData.access.trim() : "";
         router.push(
           access
             ? `/order/${order.id}?access=${encodeURIComponent(access)}`
@@ -423,69 +181,128 @@ export default function CheckoutPage() {
         return;
       }
 
-      const returnUrlIsLocal = Boolean(payData.returnUrlIsLocal);
-      const returnUrlIsHttps = payData.returnUrlIsHttps !== false;
-      if (returnUrlIsLocal || !returnUrlIsHttps) {
-        setLocalReturnWarning(true);
-        console.info("[nttdata checkout] warning", {
-          code: "RETURN_URL_NOT_PUBLIC_HTTPS",
+      // 3. Load and open Razorpay Standard Checkout.
+      if (attempt === attemptRef.current) setStage("opening");
+      await loadRazorpayScript();
+      const RazorpayCtor = window.Razorpay;
+      if (!RazorpayCtor) {
+        throw new Error("Payment window did not load. Please try again.");
+      }
+
+      await new Promise<void>((resolve, reject) => {
+        let handled = false;
+
+        const rzp = new RazorpayCtor({
+          key: String(rzpData.keyId),
+          amount: Number(rzpData.amount),
+          currency: String(rzpData.currency),
+          order_id: String(rzpData.razorpayOrderId),
+          name: "CultScribe",
+          description: `Order ${String(rzpData.orderNumber)}`,
+          prefill: {
+            name: String(rzpData.customer?.name || name.trim()),
+            email: String(rzpData.customer?.email || email.trim()),
+            contact: String(rzpData.customer?.phone || phone.trim()),
+          },
+          theme: { color: "#c41230" },
+          handler: (response) => {
+            handled = true;
+            if (attempt === attemptRef.current) {
+              setStage("verifying");
+              setError("");
+            }
+            void (async () => {
+              try {
+                // 4. Verify signature and payment status server-side before confirming.
+                const verifyRes = await fetch("/api/payments/razorpay/verify", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    orderId: order.id,
+                    razorpay_payment_id: response.razorpay_payment_id,
+                    razorpay_order_id: response.razorpay_order_id,
+                    razorpay_signature: response.razorpay_signature,
+                  }),
+                });
+                const verifyData = await verifyRes.json();
+
+                if (verifyRes.status === 202) {
+                  setNotice(
+                    "Your payment is awaiting final confirmation. Redirecting to your order page…",
+                  );
+                  router.push(`/order/${order.id}`);
+                  resolve();
+                  return;
+                }
+
+                if (verifyRes.status === 409 && verifyData.duplicatePayment) {
+                  reject(
+                    new Error(
+                      verifyData.error ||
+                        "This order was already paid. The duplicate charge has been recorded for review.",
+                    ),
+                  );
+                  return;
+                }
+
+                if (!verifyRes.ok || !verifyData.verified) {
+                  reject(
+                    new Error(
+                      verifyData.error ||
+                        "Payment verification failed. Please check your order or try again.",
+                    ),
+                  );
+                  return;
+                }
+
+                // Server transaction has cleared the cart; sync local cart state.
+                await refresh();
+                const access =
+                  typeof verifyData.access === "string"
+                    ? verifyData.access.trim()
+                    : "";
+                router.push(
+                  access
+                    ? `/order/${order.id}?access=${encodeURIComponent(access)}`
+                    : `/order/${order.id}`,
+                );
+                resolve();
+              } catch (err) {
+                reject(err);
+              }
+            })();
+          },
+          modal: {
+            ondismiss: () => {
+              if (!handled) {
+                reject(
+                  new Error(
+                    "Payment was cancelled. Your cart is still saved — you can try again.",
+                  ),
+                );
+              }
+            },
+          },
         });
-        throw new Error(
-          "Atom UAT requires a public HTTPS return URL. Set NTTDATA_RETURN_APP_URL to your HTTPS tunnel/preview origin, whitelist it with NDPS, restart, and try again.",
-        );
-      }
 
-      await loadAtomCheckoutScript(String(payData.checkoutJsUrl));
-      if (!window.AtomPaynetz) {
-        throw new Error("NTT DATA checkout library did not load");
-      }
-
-      // Official AIPAY kit: only these five fields are mandatory.
-      const options = {
-        atomTokenId: String(payData.atomTokenId),
-        merchId: String(payData.merchId),
-        custEmail: String(payData.custEmail),
-        custMobile: String(payData.custMobile),
-        returnUrl: String(payData.returnUrl),
-      };
-
-      console.info("[nttdata checkout] AtomPaynetz", {
-        optionKeys: Object.keys(options),
-        env: "uat",
-        atomTokenIdLen: options.atomTokenId.length,
-        merchIdLen: options.merchId.length,
-        custMobileLen: options.custMobile.length,
-        returnUrlHost: (() => {
-          try {
-            return new URL(options.returnUrl).hostname;
-          } catch {
-            return "invalid";
+        rzp.on("payment.failed", (failure) => {
+          if (attempt === attemptRef.current) {
+            setError(
+              failure.error?.description ||
+                "Payment failed. Please try another payment method.",
+            );
           }
-        })(),
-        returnUrlProtocol: (() => {
-          try {
-            return new URL(options.returnUrl).protocol;
-          } catch {
-            return "invalid";
-          }
-        })(),
-        returnUrlSource:
-          typeof payData.returnUrlSource === "string"
-            ? payData.returnUrlSource
-            : null,
+        });
+
+        rzp.open();
       });
-
-      // Opens the real NTT DATA UAT payment page (card / UPI / net banking).
-      // After payment, Atom POSTs encData to returnUrl → callback → /order/:id.
-      new window.AtomPaynetz(options, "uat");
-      await watchAtomCheckoutOpen({ returnUrlIsLocal: false });
     } catch (err) {
       if (attempt === attemptRef.current) {
-        setError(err instanceof Error ? err.message : "Checkout failed");
+        setError(err instanceof Error ? err.message : "Checkout failed.");
       }
     } finally {
       if (attempt === attemptRef.current) {
-        setBusy(false);
+        setStage("idle");
       }
     }
   };
@@ -495,13 +312,10 @@ export default function CheckoutPage() {
       <SiteHeader />
       <main className={styles.page}>
         <span className={styles.eyebrow}>Checkout</span>
-        <h1 className={styles.title}>
-          {useNttData ? "Secure payment" : "Confirm your order"}
-        </h1>
+        <h1 className={styles.title}>Secure payment</h1>
         <p className={styles.lead}>
-          {useNttData
-            ? "Enter your delivery details, then pay securely by card, UPI or net banking. After payment you return to your order confirmation."
-            : "Enter your delivery details. The confirm button opens WhatsApp with your notebooks, quantities, and total so we can complete the order."}
+          Enter your delivery details and pay securely via UPI, cards, or net
+          banking. Your order is confirmed as soon as payment is verified.
         </p>
 
         {loading ? <p className={styles.lead}>Loading…</p> : null}
@@ -519,13 +333,29 @@ export default function CheckoutPage() {
           <div className={styles.panelLight}>
             <div className={styles.summary}>
               <h2>Order summary</h2>
-              <ul>
-                {cart.items.map((i) => (
-                  <li key={i.productId}>
-                    <span>
-                      {i.name} × {i.quantity}
+              <ul className={styles.summaryList}>
+                {cart.items.map((item) => (
+                  <li key={item.productId} className={styles.summaryItem}>
+                    <div className={styles.summaryProduct}>
+                      <div className={styles.summaryThumb}>
+                        <Image
+                          src={item.image}
+                          alt={item.name}
+                          fill
+                          sizes="56px"
+                          className={styles.summaryThumbImg}
+                        />
+                      </div>
+                      <div className={styles.summaryMeta}>
+                        <span className={styles.summaryName}>{item.name}</span>
+                        <span className={styles.summaryQty}>
+                          Qty {item.quantity} · {formatINR(item.price)} each
+                        </span>
+                      </div>
+                    </div>
+                    <span className={styles.summaryPrice}>
+                      {formatINR(item.lineTotal)}
                     </span>
-                    <span>{formatINR(i.lineTotal)}</span>
                   </li>
                 ))}
               </ul>
@@ -537,26 +367,36 @@ export default function CheckoutPage() {
                   Combo savings · −{formatINR(cart.comboSavings)}
                 </p>
               ) : null}
-              <p className={styles.total}>
-                Books · {formatINR(cart.subtotal)}
-              </p>
-              <p className={styles.total}>
-                Delivery · {formatINR(cart.deliveryCharge)}
-              </p>
-              <p className={styles.total}>Total · {formatINR(cart.total)}</p>
+              <div className={styles.totalsBox}>
+                <div className={styles.totalRow}>
+                  <span>Books subtotal</span>
+                  <span>{formatINR(cart.subtotal)}</span>
+                </div>
+                <div className={styles.totalRow}>
+                  <span>Delivery</span>
+                  <span>{formatINR(cart.deliveryCharge)}</span>
+                </div>
+                <div className={`${styles.totalRow} ${styles.totalFinal}`}>
+                  <span>Total payable</span>
+                  <span>{formatINR(cart.total)}</span>
+                </div>
+              </div>
             </div>
 
-            {useNttData ? (
-              <p className={styles.payBadge}>Secure payment · Card · UPI · Net banking</p>
-            ) : null}
+            <p className={styles.payBadge}>
+              Secured by Razorpay · UPI · Cards · Net banking
+            </p>
 
-            {useNttData && localReturnWarning ? (
+            {notice ? (
               <p className={styles.note} role="status">
-                Online payment is temporarily unavailable. Please try again shortly.
+                {notice}
               </p>
             ) : null}
-
-            {error ? <p className={styles.error}>{error}</p> : null}
+            {error ? (
+              <p className={styles.error} role="alert">
+                {error}
+              </p>
+            ) : null}
 
             <form className={styles.form} onSubmit={(e) => void onSubmit(e)}>
               <label className={styles.label} htmlFor="name">
@@ -568,6 +408,7 @@ export default function CheckoutPage() {
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 required
+                disabled={busy}
                 autoComplete="name"
               />
 
@@ -581,11 +422,12 @@ export default function CheckoutPage() {
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 required
+                disabled={busy}
                 autoComplete="email"
               />
 
               <label className={styles.label} htmlFor="phone">
-                {useNttData ? "Phone (for payment)" : "Phone"}
+                Phone
               </label>
               <input
                 id="phone"
@@ -594,11 +436,12 @@ export default function CheckoutPage() {
                 onChange={(e) => setPhone(e.target.value)}
                 autoComplete="tel"
                 required
+                disabled={busy}
                 inputMode="tel"
               />
 
               <label className={styles.label} htmlFor="address">
-                Address
+                Delivery address
               </label>
               <textarea
                 id="address"
@@ -607,58 +450,60 @@ export default function CheckoutPage() {
                 onChange={(e) => setAddress(e.target.value)}
                 autoComplete="street-address"
                 required
+                disabled={busy}
               />
 
-              <label className={styles.label} htmlFor="city">
-                City
-              </label>
-              <input
-                id="city"
-                className={styles.input}
-                value={city}
-                onChange={(e) => setCity(e.target.value)}
-                autoComplete="address-level2"
-                required
-              />
+              <div className={styles.fieldRow}>
+                <div className={styles.fieldGroup}>
+                  <label className={styles.label} htmlFor="city">
+                    City
+                  </label>
+                  <input
+                    id="city"
+                    className={styles.input}
+                    value={city}
+                    onChange={(e) => setCity(e.target.value)}
+                    autoComplete="address-level2"
+                    required
+                    disabled={busy}
+                  />
+                </div>
 
-              <label className={styles.label} htmlFor="pincode">
-                Pincode
-              </label>
-              <input
-                id="pincode"
-                className={styles.input}
-                value={pincode}
-                onChange={(e) => setPincode(e.target.value)}
-                autoComplete="postal-code"
-                required
-              />
+                <div className={styles.fieldGroup}>
+                  <label className={styles.label} htmlFor="pincode">
+                    Pincode
+                  </label>
+                  <input
+                    id="pincode"
+                    className={styles.input}
+                    value={pincode}
+                    onChange={(e) => setPincode(e.target.value)}
+                    autoComplete="postal-code"
+                    required
+                    disabled={busy}
+                    inputMode="numeric"
+                  />
+                </div>
+              </div>
 
               <div className={styles.actions}>
                 <button
-                  className={`${styles.btn} ${
-                    useNttData ? styles.btnPay : styles.btnWhatsApp
-                  }`}
+                  className={`${styles.btn} ${styles.btnPay}`}
                   type="submit"
                   disabled={busy}
                 >
-                  {busy
-                    ? useNttData
-                      ? "Opening secure payment…"
-                      : "Opening WhatsApp…"
-                    : useNttData
-                      ? "Pay now"
-                      : "Confirm order on WhatsApp"}
+                  {buttonLabel(stage, cart.total)}
                 </button>
-                <Link className={`${styles.btn} ${styles.btnGhost}`} href="/cart">
+                <Link
+                  className={`${styles.btn} ${styles.btnGhost}`}
+                  href="/cart"
+                >
                   Back to cart
                 </Link>
               </div>
-              {useNttData ? null : (
-                <p className={styles.note}>
-                  Confirm opens WhatsApp with your order details so we can
-                  arrange payment and delivery.
-                </p>
-              )}
+              <p className={styles.note}>
+                Your cart is cleared only after your payment is verified.
+              </p>
             </form>
           </div>
         ) : null}

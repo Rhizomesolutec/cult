@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { connectDB } from "@/lib/db";
 import {
   customerPaymentsEnabled,
+  getWebhookSecrets,
   hmacMatches,
   type RazorpayPaymentEntity,
 } from "@/lib/payments/razorpay/config";
@@ -35,11 +36,16 @@ const HANDLED_EVENTS = ["payment.captured", "payment.failed", "order.paid"];
  *    payments are explicitly enabled (off by default).
  */
 export async function POST(req: Request) {
-  const testSecret = process.env.RAZORPAY_TEST_WEBHOOK_SECRET?.trim() || "";
-  const customerSecret = process.env.RAZORPAY_WEBHOOK_SECRET?.trim() || "";
-  if (!testSecret && !customerSecret) {
+  const secrets = getWebhookSecrets();
+  if (!secrets.ok) {
+    if (secrets.reason === "secrets_identical") {
+      console.error(
+        "[razorpay/webhook] misconfiguration: RAZORPAY_TEST_WEBHOOK_SECRET and RAZORPAY_WEBHOOK_SECRET must be distinct",
+      );
+    }
     return NextResponse.json({ error: "Webhook not configured" }, { status: 503 });
   }
+  const { testSecret, customerSecret } = secrets;
 
   // Signature must be computed over the exact raw body.
   const rawBody = await req.text();

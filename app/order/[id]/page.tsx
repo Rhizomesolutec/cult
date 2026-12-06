@@ -31,6 +31,7 @@ type OrderView = {
     lineTotal: number;
   }[];
   payment?: {
+    provider?: string;
     merchTxnId?: string;
     atomTxnId?: string;
     gatewayPaymentId?: string;
@@ -112,7 +113,11 @@ export default function OrderPage() {
     setError("");
     try {
       const access = readAccessToken();
-      const res = await fetch("/api/payments/nttdata/status", {
+      const statusEndpoint =
+        order?.payment?.provider === "razorpay"
+          ? "/api/payments/razorpay/status"
+          : "/api/payments/nttdata/status";
+      const res = await fetch(statusEndpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ orderId: params.id, access }),
@@ -156,8 +161,8 @@ export default function OrderPage() {
 
         {order?.status === "pending_payment" ? (
           <p className={styles.status}>
-            Your order is reserved while we wait for payment confirmation from
-            NTT DATA. You can refresh the status below if you already paid.
+            Your order is reserved while we wait for payment confirmation. You
+            can refresh the status below if you already paid.
           </p>
         ) : null}
         {order?.status === "failed" || order?.status === "cancelled" ? (
@@ -165,9 +170,17 @@ export default function OrderPage() {
             Payment did not complete. You can return to checkout and try again.
           </p>
         ) : null}
-        {order?.status === "paid" ? (
+        {order?.status === "paid" &&
+        order.fulfillmentStatus === "refund_pending" ? (
           <p className={styles.status}>
-            Payment successful. Thank you for your order. Your order details are below.
+            Your payment was received, but one or more items went out of stock
+            before confirmation. Our team has flagged your order for a refund —
+            please contact support with your order number if you need assistance.
+          </p>
+        ) : order?.status === "paid" ? (
+          <p className={styles.status}>
+            Payment successful. Thank you for your order. Your order details are
+            below.
           </p>
         ) : null}
 

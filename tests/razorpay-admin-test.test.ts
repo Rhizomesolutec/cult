@@ -493,7 +493,8 @@ describe("isolation (static)", () => {
       expect(src, f).not.toMatch(/models\/(Order|Product|Cart)|lib\/email|fulfill/);
     }
   });
-  it("the public checkout page has no Razorpay code", () => {
-    expect(readFileSync("app/checkout/page.tsx", "utf8")).not.toMatch(/razorpay/i);
+  it("the public checkout page never touches admin test endpoints or exposes secrets", () => {
+    const src = readFileSync("app/checkout/page.tsx", "utf8");
+    expect(src).not.toMatch(/\/api\/admin\/razorpay-test|RAZORPAY_KEY_SECRET|RAZORPAY_TEST_KEY_SECRET|RAZORPAY_WEBHOOK_SECRET/);
   });
 });

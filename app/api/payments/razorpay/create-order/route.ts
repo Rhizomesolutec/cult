@@ -94,6 +94,12 @@ export async function POST(req: Request) {
         { status: 400 },
       );
     }
+    if (order.payment?.provider !== "razorpay") {
+      return NextResponse.json(
+        { error: "This order uses a different payment provider and cannot be paid with Razorpay" },
+        { status: 409 },
+      );
+    }
 
     // Amount and currency come only from trusted server-side order data.
     const amount = toPaise(payableAmount(order));

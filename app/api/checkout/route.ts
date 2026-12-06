@@ -124,7 +124,7 @@ export async function POST(req: Request) {
       status: "pending_payment",
       fulfillmentStatus: "awaiting_payment",
       payment: {
-        provider: "nttdata",
+        provider: "razorpay",
         demoRef: "",
         gatewayPaymentId: "",
         merchTxnId: "",

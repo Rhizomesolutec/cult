@@ -240,7 +240,7 @@ function makeOrder(overrides: Partial<FakeOrderDoc> = {}): FakeOrderDoc {
     status: "pending_payment",
     fulfillmentStatus: "awaiting_payment",
     payment: {
-      provider: "nttdata",
+      provider: "razorpay",
       demoRef: "",
       razorpayOrderId: "",
       razorpayPaymentId: "",
@@ -691,7 +691,7 @@ describe("customer create-order idempotency and lock safety", () => {
     const docs = installFakeOrders([
       makeOrder({
         payment: {
-          provider: "nttdata",
+          provider: "razorpay",
           demoRef: "",
           razorpayOrderId: "",
           razorpayAmount: 0,
@@ -776,7 +776,7 @@ describe("customer create-order idempotency and lock safety", () => {
     const docsMissing = installFakeOrders([
       makeOrder({
         payment: {
-          provider: "nttdata",
+          provider: "razorpay",
           demoRef: "",
           razorpayOrderId: "",
           razorpayAmount: 0,
@@ -804,7 +804,7 @@ describe("customer create-order idempotency and lock safety", () => {
     const docsNull = installFakeOrders([
       makeOrder({
         payment: {
-          provider: "nttdata",
+          provider: "razorpay",
           demoRef: "",
           razorpayOrderId: "",
           razorpayAmount: 0,
@@ -832,7 +832,7 @@ describe("customer create-order idempotency and lock safety", () => {
     const docsFuture = installFakeOrders([
       makeOrder({
         payment: {
-          provider: "nttdata",
+          provider: "razorpay",
           demoRef: "",
           razorpayOrderId: "",
           razorpayAmount: 0,
