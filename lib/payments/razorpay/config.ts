@@ -9,6 +9,7 @@ export type RazorpayPaymentEntity = {
   currency: string;
   status: string;
   error_description?: string | null;
+  notes?: Record<string, string> | null;
 };
 
 export type RazorpayConfig = {

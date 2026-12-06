@@ -44,6 +44,11 @@ function appendDeliveryNote(order: OrderDocument, note: string) {
 
 /** After successful payment: confirm customer + notify delivery agency. */
 export async function notifyOrderPaid(order: OrderDocument) {
+  // Never overwrite a refund_pending order or send a normal confirmation email for it.
+  if (order.fulfillmentStatus === "refund_pending") {
+    return;
+  }
+
   // Idempotent: skip if confirmation was already sent for this order.
   const alreadyConfirmed = (order.emailLog || []).some(
     (e) => e.type === "customer_confirmation" && e.status === "sent",

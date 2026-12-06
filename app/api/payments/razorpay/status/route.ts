@@ -6,12 +6,16 @@ import { verifyOrderAccessToken } from "@/lib/payments/nttdata/order-access";
 import {
   customerPaymentsEnabled,
   getRazorpayClient,
+  toPaise,
   type RazorpayPaymentEntity,
 } from "@/lib/payments/razorpay/config";
 import {
   applyCapturedRazorpayPayment,
+  RazorpayDuplicatePaymentRecordedError,
   RazorpayVerificationError,
 } from "@/lib/payments/razorpay/fulfill";
+import { getAssociatedRazorpayOrderIds } from "@/lib/payments/razorpay/order-matching";
+import { payableAmount } from "@/lib/pricing";
 
 export const runtime = "nodejs";
 
@@ -48,15 +52,31 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 403 });
     }
 
-    const razorpayOrderId = order.payment?.razorpayOrderId || "";
-    if (order.status !== "paid" && razorpayOrderId) {
+    const candidateOrderIds = getAssociatedRazorpayOrderIds(order);
+    if (order.status !== "paid" && candidateOrderIds.length > 0) {
       const rzp = getRazorpayClient();
-      const list = await rzp.orders.fetchPayments(razorpayOrderId);
-      const captured = (list.items as unknown as RazorpayPaymentEntity[]).find(
-        (p) => p.status === "captured",
-      );
-      if (captured) {
+      const expectedAmount = toPaise(payableAmount(order));
+      for (const rzpOrderId of candidateOrderIds) {
+        const list = await rzp.orders.fetchPayments(rzpOrderId);
+        const items = list.items as unknown as RazorpayPaymentEntity[];
+        const captured = items.find((p) => p.status === "captured");
+        if (!captured) continue;
+
+        // Do not mark paid based solely on a historical ID match; payment must
+        // match the exact Razorpay order ID, INR currency, and current payable amount.
+        if (
+          captured.order_id !== rzpOrderId ||
+          String(captured.currency).toUpperCase() !== "INR" ||
+          captured.amount !== expectedAmount
+        ) {
+          console.warn("[razorpay/status] captured payment mismatch ignored", {
+            orderId: String(order._id),
+          });
+          continue;
+        }
+
         await applyCapturedRazorpayPayment(order, captured);
+        break;
       }
     }
 
@@ -68,6 +88,15 @@ export async function POST(req: Request) {
       },
     });
   } catch (error) {
+    if (error instanceof RazorpayDuplicatePaymentRecordedError) {
+      return NextResponse.json(
+        {
+          duplicatePayment: true,
+          error: "Order was already paid by another payment. Duplicate payment recorded for review.",
+        },
+        { status: 409 },
+      );
+    }
     if (error instanceof RazorpayVerificationError) {
       return NextResponse.json({ error: "Payment verification failed" }, { status: 400 });
     }
