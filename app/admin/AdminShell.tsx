@@ -43,12 +43,6 @@ export function AdminShell({ children }: { children: ReactNode }) {
           >
             Email setup
           </Link>
-          <Link
-            href="/admin/razorpay-test"
-            className={linkClass("/admin/razorpay-test")}
-          >
-            Razorpay Test
-          </Link>
           <Link href="/" className={styles.homeBtn}>
             Home
           </Link>
