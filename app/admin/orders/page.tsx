@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { AdminShell } from "../AdminShell";
 import { formatINR } from "@/lib/commerce-client";
+import { isRetainedLivePurchaseOrder } from "./purchase-filter";
 import styles from "../admin.module.css";
 
 type OrderView = {
@@ -234,7 +235,9 @@ export default function AdminOrdersPage() {
     }
   };
 
-  const refundPendingOrdersCount = orders.filter(
+  const visibleOrders = orders.filter(isRetainedLivePurchaseOrder);
+
+  const refundPendingOrdersCount = visibleOrders.filter(
     (o) =>
       o.fulfillmentStatus === "refund_pending" || o.payment?.refundRequired,
   ).length;
@@ -447,11 +450,11 @@ export default function AdminOrdersPage() {
 
       {loading ? <p className={styles.muted}>Loading purchases…</p> : null}
 
-      {!loading && orders.length === 0 ? (
+      {!loading && visibleOrders.length === 0 ? (
         <p className={styles.muted}>No purchases in the database yet.</p>
       ) : null}
 
-      {orders.map((order) => {
+      {visibleOrders.map((order) => {
         const draft = drafts[order.id] || {
           agencyName: "",
           agencyEmail: "",
