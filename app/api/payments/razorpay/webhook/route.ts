@@ -13,6 +13,11 @@ import {
   recordRazorpayFailure,
 } from "@/lib/payments/razorpay/fulfill";
 import { findCustomerOrderForWebhook } from "@/lib/payments/razorpay/order-matching";
+import {
+  isAdminLiveTestAllowed,
+  LiveTestPaymentMismatchError,
+} from "@/lib/payments/razorpay/live-test-mode";
+import { applyLiveTestPaymentResult } from "@/lib/payments/razorpay/live-test-payments";
 import { TestPaymentMismatchError } from "@/lib/payments/razorpay/test-mode";
 import { applyTestPaymentResult } from "@/lib/payments/razorpay/test-payments";
 
@@ -97,6 +102,35 @@ export async function POST(req: Request) {
       });
     }
 
+    // Live webhook domain (`RAZORPAY_WEBHOOK_SECRET`):
+    // Check trusted server-side `razorpay_live_test_payments` first (by unique
+    // razorpayOrderId, never untrusted notes) when LIVE mode is allowed.
+    // Matching admin LIVE test events are handled in complete isolation and
+    // never touch customer Orders, stock, carts, or customer emails.
+    if (isAdminLiveTestAllowed()) {
+      const eventId = req.headers.get("x-razorpay-event-id") || "";
+      const liveTestResult = await applyLiveTestPaymentResult({
+        razorpayOrderId,
+        payment,
+        source: "webhook",
+        event,
+        eventId,
+      });
+      if (liveTestResult.found) {
+        console.info("[razorpay/webhook] live test event", {
+          event,
+          found: true,
+          duplicate: liveTestResult.duplicate,
+        });
+        return NextResponse.json({
+          ok: true,
+          liveTest: true,
+          ignored: false,
+          duplicate: liveTestResult.duplicate,
+        });
+      }
+    }
+
     // Customer Orders: ignored entirely unless explicitly enabled.
     if (!customerPaymentsEnabled()) {
       return NextResponse.json({ ok: true, ignored: true });
@@ -149,7 +183,11 @@ export async function POST(req: Request) {
         alreadyRecorded: error.alreadyRecorded,
       });
     }
-    if (error instanceof RazorpayVerificationError || error instanceof TestPaymentMismatchError) {
+    if (
+      error instanceof RazorpayVerificationError ||
+      error instanceof TestPaymentMismatchError ||
+      error instanceof LiveTestPaymentMismatchError
+    ) {
       // Mismatch is permanent — retrying will not help.
       console.warn("[razorpay/webhook] rejected:", error.message);
       return NextResponse.json({ ok: true, rejected: true });
