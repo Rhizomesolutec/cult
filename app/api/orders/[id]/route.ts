@@ -55,6 +55,7 @@ export async function GET(req: Request, { params }: Params) {
           lineTotal: i.unitPrice * i.quantity,
         })),
         payment: {
+          provider: order.payment?.provider || undefined,
           merchTxnId: order.payment?.merchTxnId || undefined,
           atomTxnId: order.payment?.atomTxnId || undefined,
           gatewayPaymentId: order.payment?.gatewayPaymentId || undefined,

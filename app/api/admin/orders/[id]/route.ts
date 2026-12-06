@@ -11,6 +11,20 @@ import mongoose from "mongoose";
 
 type Params = { params: Promise<{ id: string }> };
 
+const ALLOWED_ADMIN_TRANSITIONS = new Set([
+  "confirmed",
+  "packed",
+  "shipped",
+  "delivered",
+]);
+
+const FULFILLABLE_STATUSES = new Set([
+  "confirmed",
+  "packed",
+  "shipped",
+  "delivered",
+]);
+
 export async function PATCH(req: Request, { params }: Params) {
   const admin = await requireAdmin();
   if (!admin) {
@@ -24,17 +38,57 @@ export async function PATCH(req: Request, { params }: Params) {
     }
 
     const body = (await req.json()) as {
-      fulfillmentStatus?: "packed" | "shipped" | "delivered" | "confirmed";
+      fulfillmentStatus?: string;
       agencyName?: string;
       agencyEmail?: string;
       trackingNumber?: string;
       notes?: string;
     };
 
+    const next = body.fulfillmentStatus;
+    if (next !== undefined && !ALLOWED_ADMIN_TRANSITIONS.has(next)) {
+      return NextResponse.json(
+        { error: "Invalid fulfillment status" },
+        { status: 400 },
+      );
+    }
+
     await connectDB();
     const order = await Order.findById(id);
     if (!order) {
       return NextResponse.json({ error: "Order not found" }, { status: 404 });
+    }
+
+    // Enforce server-side fulfillment transition guards BEFORE saving any changes.
+    if (next !== undefined) {
+      if (
+        order.fulfillmentStatus === "refund_pending" ||
+        order.payment?.refundRequired === true
+      ) {
+        return NextResponse.json(
+          {
+            error:
+              "Refund-pending orders cannot be packed, shipped, or delivered. Issue the refund in the Razorpay Dashboard.",
+          },
+          { status: 409 },
+        );
+      }
+
+      if (order.status !== "paid") {
+        return NextResponse.json(
+          { error: "Unpaid orders cannot be updated to this fulfillment status" },
+          { status: 409 },
+        );
+      }
+
+      if (!FULFILLABLE_STATUSES.has(order.fulfillmentStatus)) {
+        return NextResponse.json(
+          {
+            error: `Orders in "${order.fulfillmentStatus}" state cannot be transitioned to "${next}"`,
+          },
+          { status: 409 },
+        );
+      }
     }
 
     if (body.agencyName !== undefined) {
@@ -50,7 +104,6 @@ export async function PATCH(req: Request, { params }: Params) {
       order.delivery.notes = body.notes.trim();
     }
 
-    const next = body.fulfillmentStatus;
     if (next === "packed" || next === "confirmed") {
       order.fulfillmentStatus = next;
       await order.save();
@@ -59,6 +112,7 @@ export async function PATCH(req: Request, { params }: Params) {
     } else if (next === "delivered") {
       await notifyOrderDelivered(order);
     } else {
+      // Delivery-field-only update: never alters payment or fulfillment status.
       await order.save();
     }
 

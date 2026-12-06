@@ -70,6 +70,7 @@ export async function POST(req: Request) {
         alreadyPaid: true,
         orderId: String(order._id),
         fulfillmentStatus: order.fulfillmentStatus,
+        refundRequired: order.fulfillmentStatus === "refund_pending",
         access: await viewToken(order),
       });
     }
@@ -101,6 +102,8 @@ export async function POST(req: Request) {
       verified: true,
       alreadyPaid: result.alreadyPaid,
       orderId: String(result.order._id),
+      fulfillmentStatus: result.order.fulfillmentStatus,
+      refundRequired: Boolean(result.refundRequired),
       access: await viewToken(result.order),
     });
   } catch (error) {

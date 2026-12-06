@@ -15,11 +15,18 @@ export type RazorpayPaymentEntity = {
 export type RazorpayConfig = {
   keyId: string;
   keySecret: string;
+  mode: "test" | "live";
 };
 
+const TEST_KEY_PREFIX = "rzp_test_";
+const LIVE_KEY_PREFIX = "rzp_live_";
+
 /**
- * Server-only Razorpay credentials. Live keys (rzp_live_) are refused unless
- * RAZORPAY_ALLOW_LIVE=true is set explicitly, so this phase stays TEST-only.
+ * Server-only Razorpay credentials with strict mode enforcement:
+ * - Only valid, non-empty `rzp_test_*` or `rzp_live_*` key IDs are accepted.
+ * - When `RAZORPAY_ALLOW_LIVE` is not `"true"`, only `rzp_test_*` is accepted.
+ * - When `RAZORPAY_ALLOW_LIVE` is `"true"`, only `rzp_live_*` is accepted.
+ * - Secrets are never included in error messages.
  */
 export function getRazorpayConfig(): RazorpayConfig {
   const keyId = process.env.RAZORPAY_KEY_ID?.trim() || "";
@@ -27,13 +34,27 @@ export function getRazorpayConfig(): RazorpayConfig {
   if (!keyId || !keySecret) {
     throw new Error("Razorpay is not configured");
   }
-  if (
-    keyId.startsWith("rzp_live_") &&
-    process.env.RAZORPAY_ALLOW_LIVE?.trim() !== "true"
-  ) {
+  if (keySecret === keyId) {
+    throw new Error("Razorpay credentials are invalid");
+  }
+
+  const isTestKey =
+    keyId.startsWith(TEST_KEY_PREFIX) && keyId.length > TEST_KEY_PREFIX.length;
+  const isLiveKey =
+    keyId.startsWith(LIVE_KEY_PREFIX) && keyId.length > LIVE_KEY_PREFIX.length;
+  if (!isTestKey && !isLiveKey) {
+    throw new Error("Invalid Razorpay key ID format");
+  }
+
+  const allowLive = process.env.RAZORPAY_ALLOW_LIVE?.trim() === "true";
+  if (!allowLive && isLiveKey) {
     throw new Error("Razorpay live mode is disabled");
   }
-  return { keyId, keySecret };
+  if (allowLive && isTestKey) {
+    throw new Error("Razorpay live mode requires live credentials");
+  }
+
+  return { keyId, keySecret, mode: allowLive ? "live" : "test" };
 }
 
 export function getRazorpayClient(): Razorpay {
@@ -94,6 +115,27 @@ export function hmacMatches(
  */
 export function customerPaymentsEnabled(): boolean {
   return process.env.RAZORPAY_CUSTOMER_PAYMENTS_ENABLED?.trim() === "true";
+}
+
+export type RazorpayWebhookSecretsResult =
+  | { ok: true; testSecret: string; customerSecret: string }
+  | { ok: false; reason: "unconfigured" | "secrets_identical" };
+
+/**
+ * Read and validate admin-test and customer webhook secrets.
+ * Fails closed when both are non-empty and identical so customer events can
+ * never be silently routed into the admin-test handler.
+ */
+export function getWebhookSecrets(): RazorpayWebhookSecretsResult {
+  const testSecret = process.env.RAZORPAY_TEST_WEBHOOK_SECRET?.trim() || "";
+  const customerSecret = process.env.RAZORPAY_WEBHOOK_SECRET?.trim() || "";
+  if (!testSecret && !customerSecret) {
+    return { ok: false, reason: "unconfigured" };
+  }
+  if (testSecret && customerSecret && testSecret === customerSecret) {
+    return { ok: false, reason: "secrets_identical" };
+  }
+  return { ok: true, testSecret, customerSecret };
 }
 
 export function isWebhookConfigured(): boolean {

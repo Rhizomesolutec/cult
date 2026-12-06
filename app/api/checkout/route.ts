@@ -8,6 +8,7 @@ import {
 } from "@/lib/commerce";
 import { Order } from "@/lib/models/Order";
 import { Product } from "@/lib/models/Product";
+import { customerPaymentsEnabled } from "@/lib/payments/razorpay/config";
 
 const REUSE_WINDOW_MS = 30 * 60 * 1000;
 
@@ -37,6 +38,13 @@ function orderFingerprint(order: {
 }
 
 export async function POST(req: Request) {
+  if (!customerPaymentsEnabled()) {
+    return NextResponse.json(
+      { error: "Customer Razorpay checkout is currently disabled" },
+      { status: 403 },
+    );
+  }
+
   try {
     const body = (await req.json()) as {
       name?: string;
@@ -83,14 +91,21 @@ export async function POST(req: Request) {
     const reuseAfter = new Date(Date.now() - REUSE_WINDOW_MS);
 
     // Avoid duplicate pending orders on double-submit / retry.
+    // Restrict reuse strictly to pending Razorpay orders so legacy NTT DATA
+    // or missing/other-provider orders are never reused by Razorpay checkout.
     const existing = await Order.findOne({
       sessionId,
       status: "pending_payment",
       fulfillmentStatus: "awaiting_payment",
+      "payment.provider": "razorpay",
       createdAt: { $gte: reuseAfter },
     }).sort({ createdAt: -1 });
 
-    if (existing && orderFingerprint(existing) === fingerprint) {
+    if (
+      existing &&
+      existing.payment?.provider === "razorpay" &&
+      orderFingerprint(existing) === fingerprint
+    ) {
       existing.customer = { name, email, phone, address, city, pincode };
       existing.deliveryCharge = cart.deliveryCharge;
       await existing.save();
@@ -124,7 +139,7 @@ export async function POST(req: Request) {
       status: "pending_payment",
       fulfillmentStatus: "awaiting_payment",
       payment: {
-        provider: "nttdata",
+        provider: "razorpay",
         demoRef: "",
         gatewayPaymentId: "",
         merchTxnId: "",
